@@ -10,6 +10,11 @@ import os
 import psutil
 import sys
 
+try:
+    import resource  # Linux / macOS (absent sous Windows)
+except ImportError:
+    resource = None
+
 
 def _rss_bytes() -> int:
     """RAM physique actuellement utilisée par le processus."""

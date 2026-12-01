@@ -1,0 +1,32 @@
+# Service systemd : lance drone_victimes.py au démarrage du Pi et le relance s'il s'arrête
+# ou se bloque. Installé par deploy/install_service.sh (qui remplace @DIR@ et @USER@).
+#
+#   journalctl -u drone-victimes -f        # suivre le journal en direct
+#   sudo systemctl stop drone-victimes     # arrêter (ex. pour lancer hailo_tools/check_hailo.py)
+#   sudo systemctl disable drone-victimes  # ne plus lancer au démarrage
+
+[Unit]
+Description=Drone : detection de victimes (YOLO HERIDAL + Hailo-8), GPS in -> GPS out
+# Relancer indéfiniment, même après de nombreux échecs rapprochés
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=@USER@
+SupplementaryGroups=video dialout
+WorkingDirectory=@DIR@
+Environment=PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8
+# Régler ici le port GPS et la hauteur de vol (m) du plan de vol
+ExecStart=@DIR@/.venv/bin/python @DIR@/drone_victimes.py --gps /dev/serial0 --gps-configure --agl 30
+Restart=always
+RestartSec=2
+# Le programme envoie un signe de vie chaque seconde ; s'il se tait 20 s (blocage dans un
+# pilote, caméra figée au fond de libcamera...), systemd le tue et le relance. Il reprend
+# alors victimes.json de la mission en cours.
+WatchdogSec=20
+TimeoutStartSec=120
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -107,6 +107,8 @@ class Camera:
         self.name = self._grabber.name
         self._frame = frame
         self._frame_id = 0
+        self._last_frame_t = time.monotonic()
+        self.last_error: str | None = None
         self._cond = threading.Condition()
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -119,14 +121,34 @@ class Camera:
 
     def _loop(self):
         while self._running:
-            ok, frame = self._grabber.read()
-            if not ok:
+            # Une exception ici (caméra débranchée, erreur libcamera) tuerait le thread en
+            # silence et la boucle principale relirait la même image indéfiniment. On la
+            # note : read() renvoie alors toujours le même id, et l'appelant peut voir que
+            # la caméra est figée (stale_s) et la rouvrir.
+            try:
+                ok, frame = self._grabber.read()
+            except Exception as e:  # noqa: BLE001
+                self.last_error = repr(e)
+                time.sleep(0.05)
+                continue
+            if not ok or frame is None:
                 time.sleep(0.01)
                 continue
             with self._cond:
                 self._frame = frame
                 self._frame_id += 1
+                self._last_frame_t = time.monotonic()
                 self._cond.notify_all()
+
+    @property
+    def stale_s(self) -> float:
+        """Secondes depuis la dernière image reçue (caméra figée si ça grandit)."""
+        return time.monotonic() - self._last_frame_t
+
+    @property
+    def frame_t(self) -> float:
+        """time.monotonic() à la réception de la dernière image (même horloge que le GPS)."""
+        return self._last_frame_t
 
     def read(self, last_id: int = -1, timeout: float = 1.0) -> tuple[int, np.ndarray]:
         """Renvoie (id, frame) en attendant une frame plus récente que last_id."""
@@ -137,4 +159,7 @@ class Camera:
     def release(self):
         self._running = False
         self._thread.join(timeout=1.0)
-        self._grabber.release()
+        try:
+            self._grabber.release()
+        except Exception:  # noqa: BLE001  (caméra déjà morte : rien à libérer proprement)
+            pass

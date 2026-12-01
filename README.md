@@ -255,6 +255,42 @@ nettement plus lent** : lance le benchmark sur le Pi pour avoir tes vrais chiffr
 L'inférence représente environ 90 % du temps : c'est là qu'il faut agir
 (résolution, backend), pas sur le code Python autour.
 
+## 7. Photo seulement quand une NOUVELLE victime apparaît
+
+Option `--victims` de `detect.py`, `video_demo_v2.py` et `mac_demo_v2.py` (module
+[`victims/`](victims/)). Sans cette option, rien ne change.
+
+```bash
+# Sur le Pi, GPS ATGM336H sur l'UART (activer le port série dans raspi-config)
+python detect.py --model models/heridal_640.onnx --resize stretch --victims \
+    --gps /dev/serial0 --gps-configure --agl 30
+
+# Sur PC, sur une vidéo (sans GPS : test visuel seul)
+python video_demo_v2.py --video vol.mp4 --models models/heridal_v1_640.onnx --resize stretch --victims
+```
+
+Pour chaque personne détectée (et confirmée sur 3 images, pour écarter les faux positifs) :
+
+1. **Test GPS** : position au sol = GPS du drone + décalage du pixel ;
+   `sigma(h)² = sigma_g² + (h·sigma_theta)²` (GPS 2,5 m + inclinaison inconnue 3°), rayon
+   `r = C·sqrt(2 ln(1/alpha))` avec `C² = sigma1² + sigma2²` et alpha = 5 % (~10 m à 30 m
+   de haut). Hors du rayon de toutes les victimes connues -> **nouvelle**.
+2. **Test visuel** si elle est dans le rayon d'une victime connue : le sol autour des deux
+   boîtes est recalé (SIFT + RANSAC) et le centre de la nouvelle boîte est projeté dans la
+   vue de référence. Il tombe sur la victime -> **déjà vue** ; ailleurs, ou recalage
+   impossible -> **nouvelle** (dans le doute on prend la photo : oublier une victime est
+   pire qu'une photo en double).
+
+Le suivi image à image fait qu'une même personne n'est testée qu'une fois, pas à chaque image.
+
+Sorties dans `--photo-dir` (défaut : `gestion_donnees/appli/image_victime`, le dossier lu par
+`appli_victime.py`) : une photo annotée par apparition de nouvelle(s) victime(s) (rouge =
+nouvelle, vert = déjà vue, avec id, position et heure), EXIF date + GPS, et `victimes.json`.
+
+Réglages : `--agl` (hauteur de vol), `--hfov` (champ de la caméra : ~52° en 640x480 sur un
+Camera Module 3, à vérifier), ou un JSON `--victims-config` avec les champs de
+[`victims/config.py`](victims/config.py) (`sigma_g_m`, `sigma_theta_deg`, `alpha`, ...).
+
 ## Pour aller plus vite sur le Pi
 
 1. Backend NCNN (≈ 2x plus rapide qu'ONNX Runtime sur le Pi 5 d'après Ultralytics).

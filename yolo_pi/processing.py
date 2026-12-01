@@ -40,6 +40,22 @@ def preprocess(frame_bgr: np.ndarray, size: int, mode: str = "letterbox") -> tup
         dataset d'entraînement a été préparé ainsi (Roboflow "Resize ... (Stretch)",
         ex. HERIDAL) : les objets ont alors à l'inférence la même forme qu'à l'entraînement.
     """
+    canvas, info = resize_canvas(frame_bgr, size, mode)
+    # BGR -> RGB, HWC -> CHW, uint8 -> float32 [0,1], ajout de la dimension batch.
+    # blobFromImage fait tout ça en une passe C++ (plus rapide que 4 ops NumPy).
+    blob = cv2.dnn.blobFromImage(canvas, scalefactor=1 / 255.0, swapRB=True)
+    return blob, info
+
+
+def preprocess_uint8(frame_bgr: np.ndarray, size: int, mode: str = "letterbox") -> tuple[np.ndarray, LetterboxInfo]:
+    """Pour l'accélérateur Hailo : (1, size, size, 3) uint8 RGB. La division par 255 est
+    compilée dans le réseau (couche de normalisation du HEF)."""
+    canvas, info = resize_canvas(frame_bgr, size, mode)
+    return np.ascontiguousarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)[None]), info
+
+
+def resize_canvas(frame_bgr: np.ndarray, size: int, mode: str = "letterbox") -> tuple[np.ndarray, LetterboxInfo]:
+    """Image BGR -> carré BGR uint8 (size, size, 3) en letterbox ou stretch (voir preprocess)."""
     h, w = frame_bgr.shape[:2]
     if mode == "stretch":
         canvas = cv2.resize(frame_bgr, (size, size), interpolation=cv2.INTER_LINEAR)
@@ -54,11 +70,7 @@ def preprocess(frame_bgr: np.ndarray, size: int, mode: str = "letterbox") -> tup
         info = LetterboxInfo(scale, scale, pad_x, pad_y)
     else:
         raise ValueError(f"mode de redimensionnement inconnu : {mode}")
-
-    # BGR -> RGB, HWC -> CHW, uint8 -> float32 [0,1], ajout de la dimension batch.
-    # blobFromImage fait tout ça en une passe C++ (plus rapide que 4 ops NumPy).
-    blob = cv2.dnn.blobFromImage(canvas, scalefactor=1 / 255.0, swapRB=True)
-    return blob, info
+    return canvas, info
 
 
 def nms(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float) -> np.ndarray:

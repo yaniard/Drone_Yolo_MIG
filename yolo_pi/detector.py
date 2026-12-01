@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .backends import load_backend
-from .processing import Detection, postprocess, preprocess
+from .processing import Detection, postprocess, preprocess, preprocess_uint8
 
 
 @dataclass
@@ -39,10 +39,16 @@ class Detector:
 
     def __call__(self, frame_bgr: np.ndarray) -> tuple[list[Detection], Timings]:
         t0 = time.perf_counter()
-        blob, info = preprocess(frame_bgr, self.imgsz, self.resize)
+        prep = preprocess_uint8 if getattr(self.backend, "input_uint8", False) else preprocess
+        blob, info = prep(frame_bgr, self.imgsz, self.resize)
         t1 = time.perf_counter()
         out = self.backend.infer(blob)
         t2 = time.perf_counter()
         dets = postprocess(out, info, frame_bgr.shape[:2], self.conf, self.iou)
         t3 = time.perf_counter()
         return dets, Timings((t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3)
+
+    def close(self) -> None:
+        close = getattr(self.backend, "close", None)
+        if close:
+            close()

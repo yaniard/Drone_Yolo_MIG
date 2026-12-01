@@ -56,6 +56,7 @@ from yolo_pi.pi_emulation import PI_RAM_GB, PI_THREADS, PiEmulator, profile_key
 from yolo_pi.processing import Detection
 
 import enhance_detection_v2
+from victims.photosend import VictimRecorder, add_victim_args
 
 from PIL import ImageGrab
 
@@ -91,6 +92,7 @@ def parse_args():
     p.add_argument("--max-ram-gb", type=float, default=PI_RAM_GB,
                    help="plafond de RAM du processus en Go (défaut : 8, comme le Pi 5)")
     p.add_argument("--max-frames", type=int, default=0, help="(test) s'arrête après N frames")
+    add_victim_args(p)
     args = p.parse_args()
     if args.rotations < 1:
         p.error("--rotations doit être >= 1")
@@ -112,6 +114,7 @@ def main():
     # Installé en premier pour que la limite noyau (Linux) couvre aussi le chargement des modèles
     guard = MemoryGuard(args.max_ram_gb)
     print(guard.describe())
+    recorder = VictimRecorder.from_args(args)  # None sans --victims
 
     models = [m for m in args.models if Path(m).exists()]
     if not models:
@@ -159,6 +162,7 @@ def main():
     try:
         while True:
             fid, frame0 = cam.read(fid)
+            t_frame = time.monotonic()  # même horloge que le GPS
 
             mats = mats_cache.get(frame0.shape)
             if mats is None:
@@ -186,7 +190,13 @@ def main():
 
             mode = (f"mode : Raspberry Pi 5 ({emulator.source(key_name)})" if pi_mode
                     else "mode : pleine vitesse Mac")
-            out = draw_detections(frame0, dets, names=det.names)
+            if recorder:
+                res = recorder.process(frame0, dets, t_frame)  # dets : personnes uniquement
+                out = recorder.annotate(frame0, res)
+                victims_line = recorder.status(res)
+            else:
+                out = draw_detections(frame0, dets, names=det.names)
+                victims_line = "victimes : off (--victims)"
             draw_hud(out, [
                 f"{fps:5.1f} FPS",
                 mode,
@@ -196,6 +206,7 @@ def main():
                 f"conf >= {det.conf:.2f} | {len(dets)} objets",
                 f"rotations : {args.rotations} | threads : {workers}",
                 f"RAM : {ram_mb:.0f} Mo / {args.max_ram_gb:.0f} Go",
+                victims_line,
                 f"{datetime.datetime.now().replace(microsecond=0)}",
             ])
             cv2.imshow(WIN, out)
@@ -229,6 +240,9 @@ def main():
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
+        if recorder:
+            recorder.close()
+            print(f"{len(recorder.victims)} victime(s) identifiée(s), photos dans {args.photo_dir}")
         cam.release()
         cv2.destroyAllWindows()
         print(f"Pic de RAM : {guard.peak_bytes / 1024**2:.0f} Mo")

@@ -1,0 +1,19 @@
+{
+  "names": [
+    "human"
+  ],
+  "family": "yolo26n",
+  "imgsz": 640,
+  "source_onnx": "heridal_v1_640.onnx",
+  "hw_arch": "hailo8",
+  "end_nodes": [
+    "/model.23/cv2.0/cv2.0.2/Conv",
+    "/model.23/cv3.0/cv3.0.2/Conv",
+    "/model.23/cv2.1/cv2.1.2/Conv",
+    "/model.23/cv3.1/cv3.1.2/Conv",
+    "/model.23/cv2.2/cv2.2.2/Conv",
+    "/model.23/cv3.2/cv3.2.2/Conv"
+  ],
+  "input": "uint8 RGB NHWC (normalisation /255 dans le HEF)",
+  "resize": "stretch"
+}

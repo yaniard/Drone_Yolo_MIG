@@ -3,9 +3,14 @@
 Chaque backend expose aussi ce qu'il lit dans les métadonnées écrites par Ultralytics
 à l'export : `names` (noms des classes : COCO ou ton dataset fine-tuné), `family`
 (ex. "yolo26n") et `input_size`.
+
+`input_uint8` : False -> blob (1, 3, S, S) float32 [0, 1] (ONNX, NCNN) ;
+                True  -> (1, S, S, 3) uint8 RGB (Hailo, la normalisation est dans le HEF).
 """
 
 import ast
+import contextlib
+import json
 import os
 import re
 from pathlib import Path
@@ -29,6 +34,7 @@ class OnnxBackend:
     """ONNX Runtime CPU. Moteur par défaut : simple à installer, bien optimisé ARM."""
 
     name = "onnx"
+    input_uint8 = False
 
     def __init__(self, model_path: str, threads: int):
         import onnxruntime as ort
@@ -53,6 +59,9 @@ class OnnxBackend:
     def infer(self, blob: np.ndarray) -> np.ndarray:
         return self.session.run(None, {self.input_name: blob})[0]
 
+    def close(self) -> None:
+        pass
+
 
 class NcnnBackend:
     """NCNN (Tencent). Souvent plus rapide qu'ONNX Runtime sur CPU ARM.
@@ -62,6 +71,7 @@ class NcnnBackend:
     """
 
     name = "ncnn"
+    input_uint8 = False
 
     def __init__(self, model_dir: str, threads: int):
         import ncnn
@@ -105,6 +115,89 @@ class NcnnBackend:
         _, out = ex.extract("out0")
         return np.asarray(out)[None]  # (84, N) -> (1, 84, N)
 
+    def close(self) -> None:
+        pass
+
+
+class HailoBackend:
+    """Accélérateur Hailo-8 (AI HAT+ du Raspberry Pi 5) via HailoRT (`sudo apt install hailo-all`).
+
+    Attend le .hef produit par hailo_tools/compile_hef.py : le réseau est coupé avant le décodage
+    (6 sorties brutes), décodé ensuite sur le CPU par yolo_head.py. Les noms de classes et
+    la taille d'entrée sont lus dans <modèle>.meta.json (écrit à la compilation), car un
+    HEF ne contient pas les métadonnées d'Ultralytics.
+
+    L'appareil est ouvert une fois pour toutes (contexte gardé ouvert) : chaque image ne
+    coûte qu'un transfert PCIe + l'inférence. close() libère l'appareil (indispensable
+    avant de le rouvrir après une erreur).
+    """
+
+    name = "hailo"
+    input_uint8 = True
+
+    def __init__(self, hef_path: str, timeout_ms: int = 2000):
+        from hailo_platform import (HEF, ConfigureParams, FormatType, HailoSchedulingAlgorithm,
+                                    HailoStreamInterface, InferVStreams, InputVStreamParams,
+                                    OutputVStreamParams, VDevice)
+        from .yolo_head import split_head_outputs
+
+        meta_path = Path(hef_path).with_suffix(".meta.json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        self._stack = contextlib.ExitStack()
+        try:
+            self.hef = HEF(hef_path)
+            params = VDevice.create_params()
+            # Pas d'ordonnanceur multi-réseaux : un seul réseau, activé à la main (plus simple,
+            # et une erreur claire si un autre programme tient déjà l'accélérateur).
+            params.scheduling_algorithm = HailoSchedulingAlgorithm.NONE
+            device = self._stack.enter_context(VDevice(params=params))
+            cfg = ConfigureParams.create_from_hef(hef=self.hef, interface=HailoStreamInterface.PCIe)
+            group = device.configure(self.hef, cfg)[0]
+            try:   # timeout : une inférence bloquée lève une exception au lieu de figer le programme
+                in_p = InputVStreamParams.make(group, format_type=FormatType.UINT8,
+                                               timeout_ms=timeout_ms)
+                out_p = OutputVStreamParams.make(group, format_type=FormatType.FLOAT32,
+                                                 timeout_ms=timeout_ms)
+            except TypeError:   # ancienne version de HailoRT sans timeout_ms
+                in_p = InputVStreamParams.make(group, format_type=FormatType.UINT8)
+                out_p = OutputVStreamParams.make(group, format_type=FormatType.FLOAT32)
+            self._pipe = self._stack.enter_context(InferVStreams(group, in_p, out_p))
+            self._stack.enter_context(group.activate(group.create_params()))
+        except BaseException:
+            self._stack.close()
+            raise
+
+        inp = self.hef.get_input_vstream_infos()[0]
+        self.input_name = inp.name
+        h, w, c = (int(x) for x in inp.shape)
+        if h != w or c != 3:
+            self.close()
+            raise ValueError(f"Entrée du HEF inattendue : {inp.shape} (attendu S x S x 3)")
+        self.input_size = h
+        outs = self.hef.get_output_vstream_infos()
+        self.output_names = [o.name for o in outs]
+        names = meta.get("names")
+        try:
+            self._pairs, nc = split_head_outputs([tuple(int(x) for x in o.shape) for o in outs],
+                                                 len(names) if names else None)
+        except ValueError:
+            self.close()
+            raise
+        self.names = list(names) if names else [f"classe{i}" for i in range(nc)]
+        self.family = meta.get("family", "unknown")
+        self.device_info = f"{len(outs)} sorties {[tuple(o.shape) for o in outs]}"
+
+    def infer(self, batch: np.ndarray) -> np.ndarray:
+        from .yolo_head import decode_head
+
+        res = self._pipe.infer({self.input_name: batch})
+        return decode_head([res[n] for n in self.output_names], self.input_size, self._pairs)
+
+    def close(self) -> None:
+        stack, self._stack = getattr(self, "_stack", None), None
+        if stack is not None:
+            stack.close()
+
 
 def load_backend(model: str, threads: int | None = None):
     threads = threads or min(4, os.cpu_count() or 4)
@@ -112,4 +205,6 @@ def load_backend(model: str, threads: int | None = None):
         return NcnnBackend(model, threads)
     if model.endswith(".onnx"):
         return OnnxBackend(model, threads)
-    raise ValueError(f"Modèle non reconnu : {model} (attendu : .onnx ou dossier *_ncnn_model)")
+    if model.endswith(".hef"):
+        return HailoBackend(model)
+    raise ValueError(f"Modèle non reconnu : {model} (attendu : .onnx, .hef ou dossier *_ncnn_model)")

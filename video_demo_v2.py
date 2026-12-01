@@ -58,6 +58,7 @@ from yolo_pi.processing import Detection
 
 import filter
 import enhance_detection_v2
+from victims.photosend import VictimRecorder, add_victim_args
 
 WIN = "YOLO v2 - lecture MP4  (m: modele | p: mode Pi | s: capture | q: quitter)"
 
@@ -90,6 +91,7 @@ def parse_args():
     p.add_argument("--max-frames", type=int, default=0, help="(test) s'arrête après N frames")
     p.add_argument("--loop", action="store_true",
                    help="boucle la vidéo en boucle infinie")
+    add_victim_args(p)
     args = p.parse_args()
     if args.rotations < 1:
         p.error("--rotations doit être >= 1")
@@ -163,6 +165,7 @@ def main():
     mats_cache = {}  # matrices précalculées par taille d'image
     n, fps = 0, 0.0
     paused = False
+    recorder = VictimRecorder.from_args(args)  # None sans --victims
     last_out = None
     try:
         while True:
@@ -224,7 +227,14 @@ def main():
             pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
             progress = f"frame {pos}/{total_frames}" if total_frames > 0 else f"frame {pos}"
 
-            out = draw_detections(frame0, dets, names=det.names)
+            if recorder:
+                # Temps de la vidéo comme horloge ; dets ne contient déjà que des personnes.
+                res = recorder.process(frame0, dets, t=pos / video_fps)
+                out = recorder.annotate(frame0, res)
+                victims_line = recorder.status(res)
+            else:
+                out = draw_detections(frame0, dets, names=det.names)
+                victims_line = "victimes : off (--victims)"
             draw_hud(out, [
                 f"{fps:5.1f} FPS",
                 mode,
@@ -235,6 +245,7 @@ def main():
                 f"rotations : {args.rotations} | threads : {workers}",
                 f"RAM : {ram_mb:.0f} Mo / {args.max_ram_gb:.0f} Go",
                 f"video : {video_path.name} | {progress}",
+                victims_line,
                 f"{datetime.datetime.now().replace(microsecond=0)}",
             ])
             cv2.imshow(WIN, out)
@@ -280,6 +291,9 @@ def main():
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
+        if recorder:
+            recorder.close()
+            print(f"{len(recorder.victims)} victime(s) identifiée(s), photos dans {args.photo_dir}")
         cap.release()
         cv2.destroyAllWindows()
         print(f"Pic de RAM : {guard.peak_bytes / 1024**2:.0f} Mo")

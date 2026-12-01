@@ -5,3 +5,7 @@ image_victime
 .vscode/
 pi_profile.json
 video_test.mp4
+logs/
+hailo_build/
+*.har
+gestion_donnees/mail/mail_config.json
