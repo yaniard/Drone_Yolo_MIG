@@ -34,6 +34,8 @@ try:
 except ImportError:
     raise SystemExit("Pillow est requis pour lire les images et l'EXIF : pip install Pillow")
 
+from carte_victimes import CarteVictimes   # onglet « Carte » (OpenStreetMap)
+
 
 CONFIG = Path.home() / ".horus_dossier.json"
 DOSSIER_PAR_DEFAUT = None
@@ -316,6 +318,8 @@ class AppliVictime(tk.Tk):
         self.onglet_archives = ttk.Frame(self.notebook)
         self.notebook.add(self.onglet_attente, text="En attente")
         self.notebook.add(self.onglet_archives, text="Secourues")
+        self.onglet_carte = CarteVictimes(self.notebook)
+        self.notebook.add(self.onglet_carte, text="Carte")
         self.canvas_attente, self.interieur_attente = self._creer_zone_defilante(self.onglet_attente)
         self.canvas_archives, self.interieur_archives = self._creer_zone_defilante(self.onglet_archives)
 
@@ -366,6 +370,7 @@ class AppliVictime(tk.Tk):
         self.title("Horus")
         attente = [t for t in images if t[4]["Etat"] != "secouru"]
         archives = [t for t in images if t[4]["Etat"] == "secouru"]
+        self.onglet_carte.afficher(images)
         if not images:
             ttk.Label(self.interieur_attente, style="SousTitre.TLabel", justify="center",
                       text="En attente des photos et fichiers victimes.json…").grid(padx=40, pady=60)
@@ -481,6 +486,7 @@ class AppliVictime(tk.Tk):
             messagebox.showerror("HORUS", f"Impossible de modifier le JSON : {exc}", parent=self)
             return
         data['Etat'] = nouvel_etat
+        self.onglet_carte.rafraichir()   # la couleur du marqueur change
         if carte in liste_source:
             liste_source.remove(carte)
         carte.destroy()
