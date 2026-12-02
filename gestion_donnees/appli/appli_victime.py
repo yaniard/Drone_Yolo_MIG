@@ -16,10 +16,8 @@ Dépendance : Pillow (pip install Pillow). Tkinter est inclus avec Python :
 aucune compilation nécessaire.
 """
 
-
 from __future__ import annotations
 
-import time
 import os
 import subprocess
 import sys
@@ -27,7 +25,7 @@ import tkinter as tk
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, ttk, messagebox
 import math
 import json
 
@@ -37,8 +35,9 @@ except ImportError:
     raise SystemExit("Pillow est requis pour lire les images et l'EXIF : pip install Pillow")
 
 
-DOSSIER_PAR_DEFAUT = Path(__file__).resolve().parent / "image_victime"
-EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".json"}
+CONFIG = Path.home() / ".horus_dossier.json"
+DOSSIER_PAR_DEFAUT = None
+EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 
 MINIATURE = (280, 190)   # taille max de la miniature (largeur, hauteur)
 LARGEUR_CARTE = 320      # largeur d'une carte -> sert au calcul du nombre de colonnes
@@ -54,7 +53,7 @@ ACCENT = "#2563eb"
 ACCENT_FONCE = "#1d4ed8"
 POLICE = "Segoe UI"
 
-INTERVALLE_RAFRAICHISSEMENT_MS = 30_000
+INTERVALLE_RAFRAICHISSEMENT_MS = 5_000
 
 # --------------------------------------------------------------------------- EXIF
 
@@ -84,76 +83,120 @@ def formater_gps(gps: tuple[float, float]) -> str:
 
 
 def lire_exif(chemin: Path) -> dict:
-    """Date/heure et GPS d'une image ; None si absents ou image illisible."""
     resultat = {"date": None, "date_brute": None, "gps": None}
     try:
         with Image.open(chemin) as img:
             exif = img.getexif()
-            sous_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+            sous_ifd = exif.get_ifd(34665)
+            brute = sous_ifd.get(36867) or sous_ifd.get(36868) or exif.get(306)
+            resultat["date_brute"] = str(brute) if brute else None
+            resultat["date"] = formater_date(brute)
+            gps = exif.get_ifd(34853)
+            if all(gps.get(k) is not None for k in (1, 2, 3, 4)):
+                resultat["gps"] = gps_valide((_dms_vers_degres(gps[2], gps[1]),
+                                                _dms_vers_degres(gps[4], gps[3])))
     except Exception:
-        return resultat
-    # DateTimeOriginal (36867), sinon DateTimeDigitized (36868), sinon DateTime (306)
-    brute = sous_ifd.get(36867) or sous_ifd.get(36868) or exif.get(306)
-    resultat["date_brute"] = str(brute) if brute else None
-    resultat["date"] = formater_date(brute)
-    gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
-    lat, lat_ref = gps_ifd.get(2), gps_ifd.get(1)
-    lon, lon_ref = gps_ifd.get(4), gps_ifd.get(3)
-    if lat and lon and lat_ref and lon_ref:
-        resultat["gps"] = (_dms_vers_degres(lat, lat_ref), _dms_vers_degres(lon, lon_ref))
+        pass
     return resultat
 
 
-def _persister_etat(chemin_json: Path, data: dict, etat: str) -> None:
-    """Écrit l'état ('en_attente' / 'secouru') dans le JSON associé à la détection.
+def gps_valide(valeur):
+    if isinstance(valeur, dict):
+        valeur = (valeur.get("latitude"), valeur.get("longitude"))
+    if not isinstance(valeur, (list, tuple)) or len(valeur) != 2:
+        return None
+    try:
+        lat, lon = map(float, valeur)
+        if (-90 <= lat <= 90 and -180 <= lon <= 180 and (lat, lon) != (0, 0)):
+            return lat, lon
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
 
-    Travaille sur une copie de `data` pour ne pas modifier le dict en mémoire
-    (où 'Heure' est un datetime après lister_images).
-    """
-    copie = dict(data)
-    heure = copie.get('Heure')
-    if isinstance(heure, datetime):
-        copie['Heure'] = heure.strftime("%Y-%m-%d-%H-%M-%S")
-    copie['Etat'] = etat
-    with open(chemin_json, 'w', encoding='utf-8') as f:
-        json.dump(copie, f, indent=4, ensure_ascii=False)
+
+def lire_heure(valeur):
+    if not isinstance(valeur, str):
+        return None
+    for fmt in ("%Y-%m-%d-%H-%M-%S", "%Y:%m:%d %H:%M:%S",
+                "%Y%m%d_%H%M%S", "%d/%m/%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(valeur, fmt)
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(valeur)
+        return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+    except ValueError:
+        return None
+
+
+def _persister_etat(chemin_json: Path, data: dict, etat: str) -> None:
+    # Relire le fichier d'origine pour conserver les champs du Raspberry.
+    copie = json.loads(chemin_json.read_text(encoding="utf-8-sig"))
+    copie["Etat"] = etat
+    if "'Etat" in copie:
+        copie["'Etat"] = etat
+    temporaire = chemin_json.with_name(chemin_json.name + ".tmp")
+    try:
+        temporaire.write_text(json.dumps(copie, indent=4, ensure_ascii=False), encoding="utf-8")
+        temporaire.replace(chemin_json)
+    finally:
+        temporaire.unlink(missing_ok=True)
 
 
 def score(heure, nb_victimes) -> float:
-    '''
-    Ajoute un score dans [0, 1[ à chaque image en fonction de l'heure et de nb_victimes
-    '''
-    current_time = datetime.now()
-    detla_t = (current_time - datetime.strptime(heure, "%Y-%m-%d-%H-%M-%S")).total_seconds()
-    score = (2/math.pi) * math.atan(detla_t/3600 * nb_victimes)
-    return score
+    if not isinstance(heure, datetime):
+        heure = lire_heure(heure)
+    if heure is None or nb_victimes is None:
+        return 0.0
+    delta = max(0, (datetime.now() - heure).total_seconds())
+    return min(0.999999, (2/math.pi) * math.atan(delta/3600 * nb_victimes))
 
-def lister_images(dossier: Path) -> list[tuple[Path, Path, dict, float, dict]]:
-    """Images du dossier triées par score.
 
-    Chaque élément : (chemin_image, chemin_json, exif, score, data).
-    """
+def lister_images(dossier: Path, erreurs=None) -> list[tuple[Path, Path, dict, float, dict]]:
+    """Une observation = un JPEG et victimes.json dans un même sous-dossier."""
+    if erreurs is None:
+        erreurs = []
     images = []
-    for sous_dossier in dossier.iterdir():
+    for sous_dossier in sorted(dossier.iterdir()):
         if not sous_dossier.is_dir():
             continue
-        chm, chemin_json, data = Path(''), None, {}
-        heure, nb_victimes = '', 0
-        for chemin in sorted(sous_dossier.iterdir()):
-            if chemin.is_file() and chemin.suffix.lower() in EXTENSIONS:
-                if chemin.suffix.lower() == '.json':
-                    chemin_json = chemin
-                    with open(chemin, encoding='utf-8') as file:
-                        data = json.load(file)
-                        heure = data['Heure']
-                        data['Heure'] = datetime.strptime(data['Heure'], "%Y-%m-%d-%H-%M-%S")
-                        nb_victimes = data['Nombre de victimes']
-                else:
-                    chm = chemin
-        if chemin_json is None or str(chm) == '.':
-            continue  # sous-dossier sans JSON ou sans image : ignoré
-        images.append((chm, chemin_json, lire_exif(chm), score(heure, nb_victimes), data))
-    images.sort(key=lambda t: (t[3], t[2]["date_brute"] or "", t[0].name), reverse=True)
+        try:
+            fichiers = sorted(sous_dossier.iterdir())
+            photos = [p for p in fichiers if p.is_file() and p.suffix.lower() in EXTENSIONS]
+            jsons = [p for p in fichiers if p.is_file() and p.name.lower() in ("victimes.json", "infos.json")]
+            if len(photos) != 1 or len(jsons) != 1:
+                erreurs.append(f"{sous_dossier.name} : photo ou JSON manquant/ambigu")
+                continue
+            chm, chemin_json = photos[0], jsons[0]
+            data = json.loads(chemin_json.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON non objet")
+            # Vérifier que la photo est réellement lisible après synchronisation.
+            with Image.open(chm) as img:
+                img.verify()
+            exif = lire_exif(chm)
+            heure = lire_heure(data.get("Heure")) or lire_heure(exif.get("date_brute"))
+            source = "détection"
+            if heure is None:
+                heure = lire_heure(sous_dossier.name[:15])
+                source = "réception mail"
+            data["Heure"] = heure
+            data["_source_heure"] = source
+            try:
+                nb = data.get("Nombre de victimes", data.get("nombre_victimes"))
+                n = float(nb)
+                nb = int(n) if n >= 0 and n.is_integer() else None
+            except (TypeError, ValueError, OverflowError):
+                nb = None
+            data["Nombre de victimes"] = nb
+            etat = data.get("Etat", data.get("'Etat", data.get("etat", "en_attente")))
+            data["Etat"] = "secouru" if str(etat).strip().lower() in ("secouru", "secourue", "secourus", "secourues") else "en_attente"
+            data["Localisation"] = gps_valide(data.get("Localisation", data.get("localisation"))) or exif["gps"]
+            images.append((chm, chemin_json, exif, score(heure, nb), data))
+        except (OSError, ValueError, TypeError, SyntaxError) as exc:
+            erreurs.append(f"{sous_dossier.name} : {exc}")
+    images.sort(key=lambda t: (t[3], t[4]["Heure"] or datetime.min, t[0].name), reverse=True)
     return images
 
 
@@ -171,13 +214,13 @@ def ouvrir_avec_systeme(chemin: Path) -> None:
 # --------------------------------------------------------------------------- GUI
 
 class AppliVictime(tk.Tk):
-    def __init__(self, dossier: Path):
+    def __init__(self, dossier: Path | None):
         super().__init__()
         try:
             self.iconbitmap(str(Path(__file__).resolve().parent / "img" / "Eye_of_Horus_bw.ico"))
         except tk.TclError:
             pass
-        self.dossier = Path(dossier)
+        self.dossier = Path(dossier) if dossier else None
         self.cartes_attente: list[tk.Widget] = []
         self.cartes_archives: list[tk.Widget] = []
         self.geometry("1120x720")
@@ -186,9 +229,10 @@ class AppliVictime(tk.Tk):
 
         self._configurer_styles()
         self._construire_interface()
-        self.charger()
         self._job_rafraichissement = None
         self._dernier_scan = None
+        self._incomplet = False
+        self.charger()
         self.protocol("WM_DELETE_WINDOW", self._quitter)
         self._planifier_rafraichissement()
 
@@ -202,23 +246,25 @@ class AppliVictime(tk.Tk):
                                                  self._rafraichir_auto)
 
     def _rafraichir_auto(self) -> None:
+        self._job_rafraichissement = None
         try:
-            if self._dossier_a_change():      # évite de tout reconstruire inutilement
+            if self.dossier and (self._incomplet or self._dossier_a_change()):
                 self.charger()
         except Exception as exc:              # un refresh auto ne doit jamais tuer l'app
-            print(f"Rafraîchissement auto ignoré : {exc}", file=sys.stderr)
+            self.lbl_statut.config(text=f"Erreur de synchronisation : {exc}")
+            self._incomplet = True
         finally:
             self._planifier_rafraichissement()   # replanification même en cas d'erreur
 
     def _signature_dossier(self) -> tuple:
         """Empreinte rapide du contenu du dossier : (chemin relatif, taille, mtime)."""
         sig = []
-        if self.dossier.is_dir():
-            for p in sorted(self.dossier.rglob("*")):
-                if p.is_file():
+        if self.dossier is not None and self.dossier.is_dir():
+            for p in sorted(self.dossier.glob("*/*")):
+                if p.is_file() and (p.suffix.lower() in EXTENSIONS or p.name.lower() in ("victimes.json", "infos.json")):
                     st = p.stat()
                     sig.append((str(p.relative_to(self.dossier)), st.st_size, st.st_mtime))
-        return tuple(sig)
+        return (str(self.dossier), self.dossier is not None and self.dossier.is_dir(), tuple(sig))
 
     def _dossier_a_change(self) -> bool:
         sig = self._signature_dossier()
@@ -262,7 +308,7 @@ class AppliVictime(tk.Tk):
         ttk.Button(boutons, text="Rafraîchir", style="Accent.TButton",
                    command=self.charger).pack(side="left", padx=4)
         ttk.Button(boutons, text="Ouvrir le dossier",
-                   command=lambda: ouvrir_avec_systeme(self.dossier)).pack(side="left", padx=4)
+                   command=self.ouvrir_dossier).pack(side="left", padx=4)
 
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=18, pady=(0, 8))
@@ -298,41 +344,50 @@ class AppliVictime(tk.Tk):
     # ------------------------------------------------------------------ contenu
 
     def charger(self) -> None:
-        for carte in self.cartes_attente + self.cartes_archives:
-            carte.destroy()
+        if self.dossier is None or not self.dossier.is_dir():
+            self.lbl_statut.config(text="Choisis le dossier photos dans Google Drive." if self.dossier is None else f"Dossier inaccessible : {self.dossier}")
+            self._incomplet = self.dossier is not None
+            return
+        erreurs = []
+        try:
+            signature = self._signature_dossier()
+            images = lister_images(self.dossier, erreurs)
+            self._dernier_scan = signature
+        except OSError as exc:
+            self.lbl_statut.config(text=f"Drive inaccessible : {exc}")
+            self._incomplet = True
+            return
+        self._incomplet = bool(erreurs)
+        for zone in (self.interieur_attente, self.interieur_archives):
+            for enfant in zone.winfo_children():
+                enfant.destroy()
         self.cartes_attente = []
         self.cartes_archives = []
-        self.title(f"Horus")
-        # self.lbl_dossier.config(text=str(self.dossier))
-        self.canvas_attente.yview_moveto(0)
-        self.canvas_archives.yview_moveto(0)
-        if not self.dossier.is_dir():
-            self.lbl_statut.config(text=f"Dossier introuvable : {self.dossier}")
-            return
-        images = lister_images(self.dossier)
-        attente = [t for t in images if t[4].get('Etat', 'en_attente') != 'secouru']
-        archives = [t for t in images if t[4].get('Etat', 'en_attente') == 'secouru']
+        self.title("Horus")
+        attente = [t for t in images if t[4]["Etat"] != "secouru"]
+        archives = [t for t in images if t[4]["Etat"] == "secouru"]
         if not images:
             ttk.Label(self.interieur_attente, style="SousTitre.TLabel", justify="center",
-                      text="Aucune image dans ce dossier.\n"
-                           "Ajoute des photos dans image_victime puis clique sur « Rafraîchir »."
-                      ).grid(padx=40, pady=60)
-        for chemin, chemin_json, exif, score_, data in attente:
-            self.cartes_attente.append(self._creer_carte(
-                self.interieur_attente, chemin, chemin_json, exif, data,
-                urgency=math.floor(3*score_)))
-        for chemin, chemin_json, exif, score_, data in archives:
-            self.cartes_archives.append(self._creer_carte(
-                self.interieur_archives, chemin, chemin_json, exif, data,
-                urgency=math.floor(3*score_)))
+                      text="En attente des photos et fichiers victimes.json…").grid(padx=40, pady=60)
+        for groupe, zone, cartes in ((attente, self.interieur_attente, self.cartes_attente),
+                                      (archives, self.interieur_archives, self.cartes_archives)):
+            for chemin, chemin_json, exif, score_, data in groupe:
+                cartes.append(self._creer_carte(zone, chemin, chemin_json, exif, data,
+                                               urgency=math.floor(3*score_)))
         self._reorganiser()
         self._mettre_a_jour_onglets()
-        self.lbl_statut.config(text=f"{len(attente)} en attente — {len(archives)} secourue(s) — {self.dossier}")
+        message = f"{len(attente)} en attente — {len(archives)} secourue(s) — {self.dossier}"
+        if erreurs:
+            message += f" | {len(erreurs)} dossier(s) à vérifier"
+            print("\n".join(erreurs), file=sys.stderr)
+        self.lbl_statut.config(text=message)
 
     def _creer_carte(self, parent, chemin: Path, chemin_json: Path, exif: dict, data, urgency=1) -> tk.Frame:
         secouru = data.get('Etat', 'en_attente') == 'secouru'
         if secouru:
             border_color = 'green'
+        elif data['Nombre de victimes'] is None or data['Heure'] is None:
+            border_color = BORDURE
         elif urgency == 0:
             border_color = 'yellow'
         elif urgency == 1:
@@ -363,11 +418,16 @@ class AppliVictime(tk.Tk):
 
         tk.Label(contenu, text=chemin.name, bg=CARTE, fg=TEXTE,
                  font=(POLICE, 10, "bold")).pack(padx=10, anchor="w")
-        tk.Label(contenu, text=f"Temps depuis détection : {(datetime.now().replace(microsecond=0) - data['Heure'].replace(microsecond=0)) or 'non renseignée'}",
-                 bg=CARTE, fg=SECONDAIRE, font=(POLICE, 9)).pack(padx=10, anchor="w", pady=(2, 0))
+        heure = data['Heure']
+        if heure is None:
+            texte_heure = "Date : N/A"
+        else:
+            texte_heure = f"{data['_source_heure'].capitalize()} : {heure:%d/%m/%Y %H:%M:%S}"
+        tk.Label(contenu, text=texte_heure, bg=CARTE, fg=SECONDAIRE,
+                 font=(POLICE, 9)).pack(padx=10, anchor="w", pady=(2, 0))
 
-        if exif["gps"] or data['Localisation']:
-            lat, lon = data['Localisation'] or exif["gps"]
+        if data['Localisation'] is not None:
+            lat, lon = data['Localisation']
             ligne_gps = tk.Frame(contenu, bg=CARTE)
             ligne_gps.pack(padx=10, anchor="w", pady=(2, 0))
             tk.Button(ligne_gps, text=f"GPS : {formater_gps([lat, lon])}", bg=CARTE, fg=ACCENT, bd=0,
@@ -376,14 +436,14 @@ class AppliVictime(tk.Tk):
                       webbrowser.open(f"https://www.google.com/maps?q={la},{lo}")
                       ).pack(side="left")
         else:
-            tk.Label(contenu, text="GPS : non renseigné", bg=CARTE, fg=SECONDAIRE,
+            tk.Label(contenu, text="GPS : N/A", bg=CARTE, fg=SECONDAIRE,
                      font=(POLICE, 9)).pack(padx=10, anchor="w", pady=(2, 0))
 
         # Description « nombre de victimes »
         tk.Frame(contenu, bg=BORDURE, height=1).pack(fill="x", padx=10, pady=(8, 4))
         tk.Label(contenu, text="Nombre de victimes détectées :", bg=CARTE, fg=TEXTE,
                  font=(POLICE, 13, "bold")).pack(padx=10, anchor="w")
-        tk.Label(contenu, text=str(data['Nombre de victimes']), bg=CARTE, fg='red',
+        tk.Label(contenu, text=str(data['Nombre de victimes']) if data['Nombre de victimes'] is not None else 'N/A', bg=CARTE, fg='red',
                          font=(POLICE, 13, "bold")).pack(padx=10, anchor="w")
 
         def archive():
@@ -415,7 +475,11 @@ class AppliVictime(tk.Tk):
         liste_cible  = self.cartes_attente if secouru else self.cartes_archives
         zone_cible   = self.interieur_attente if secouru else self.interieur_archives
 
-        _persister_etat(chemin_json, data, nouvel_etat)   # écrit "Etat" dans le JSON
+        try:
+            _persister_etat(chemin_json, data, nouvel_etat)
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("HORUS", f"Impossible de modifier le JSON : {exc}", parent=self)
+            return
         data['Etat'] = nouvel_etat
         if carte in liste_source:
             liste_source.remove(carte)
@@ -434,10 +498,25 @@ class AppliVictime(tk.Tk):
     # ------------------------------------------------------------------ eventos
 
     def choisir_dossier(self) -> None:
-        choix = filedialog.askdirectory(initialdir=str(self.dossier), title="Dossier d'images")
+        initial = self.dossier if self.dossier and self.dossier.is_dir() else Path.home()
+        choix = filedialog.askdirectory(parent=self, initialdir=str(initial), title="Choisir le dossier photos de Google Drive", mustexist=True)
         if choix:
             self.dossier = Path(choix)
+            self._dernier_scan = None
             self.charger()
+            try:
+                CONFIG.write_text(json.dumps({"dossier": str(self.dossier)}, ensure_ascii=False), encoding="utf-8")
+            except OSError as exc:
+                print(f"Chemin non mémorisé : {exc}", file=sys.stderr)
+
+    def ouvrir_dossier(self) -> None:
+        if self.dossier is None or not self.dossier.is_dir():
+            self.choisir_dossier()
+            return
+        try:
+            ouvrir_avec_systeme(self.dossier)
+        except OSError as exc:
+            messagebox.showerror("HORUS", str(exc), parent=self)
 
     def _reorganiser(self) -> None:
         for canvas, cartes in ((self.canvas_attente, self.cartes_attente),
@@ -453,7 +532,7 @@ class AppliVictime(tk.Tk):
     def _molette(self, event) -> None:
         if event.num == 4:
             delta = -1
-        elif event.num == 5:
+        elif event.num ==5:
             delta = 1
         else:
             delta = -1 if event.delta > 0 else 1
@@ -462,6 +541,11 @@ class AppliVictime(tk.Tk):
 
 def main() -> None:
     dossier = Path(sys.argv[1]) if len(sys.argv) > 1 else DOSSIER_PAR_DEFAUT
+    if dossier is None:
+        try:
+            dossier = Path(json.loads(CONFIG.read_text(encoding="utf-8"))["dossier"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     AppliVictime(dossier).mainloop()
 
 
